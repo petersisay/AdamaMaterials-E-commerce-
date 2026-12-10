@@ -22,89 +22,18 @@ const Product = require('../models/Product');
 const Migration = require('../models/Migration');
 
 /**
- * Idempotent seeder that guarantees approved materials exist in the catalog.
- * Runs safely in production, staging, and development.
+ * Idempotent seeder that guarantees initial approved materials exist only when
+ * the products collection is completely empty. Never overwrites existing products
+ * or overrides admin approval statuses.
  */
 async function ensureApprovedProductsExist() {
   try {
-    // 1. Permanently heal legacy title misspellings and standardize generic titles
-    const titleRenames = {
-      'Shirt': 'Everyday Pre-Shrunk Cotton Casual Shirt',
-      'T-Shirt': 'Premium Apostolic Typography Graphic T-Shirt',
-      'Jacket': 'Weather-Resistant Insulated Winter Jacket',
-      'Tea Mug': 'High-Gloss Ceramic Tea Mug',
-      'Bible Verse Coffee Cup': 'Inspirational Scripture Ceramic Coffee Cup',
-      'Bible Cover': 'Protective Handcrafted Leather Bible Cover Case',
-      'Biblical Books': 'Kalu Ynager Biblical Doctrine Study Books',
-      'Bible Verse Tote Bag': 'Eco-Friendly Canvas Scripture Tote Bag',
-      'Cap': 'Embroidered Apostolic Monogram Baseball Cap',
-      'Hoddie': 'Classic Heavyweight Cotton Hoodie',
-      'Hoodie': 'Classic Heavyweight Cotton Hoodie',
-      'Bible Verse Hoddie': 'Bible Verse Hoodie'
-    };
-
-    for (const [oldName, newName] of Object.entries(titleRenames)) {
-      await Product.updateMany({ name: oldName }, { $set: { name: newName } });
-    }
-
-    // 2. Apply realistic ETB market prices
-    const realisticProductPrices = {
-      'Used 3-Phase Industrial Electric Motor (5.5kW)': 18500,
-      'Used Corrugated Galvanized Iron Sheets (8 Pcs)': 3800,
-      'Heavy-Duty Used Plastic Water Barrels (200L - Blue)': 2100,
-      'Scrap Copper Wires (12kg Stripped Bright Copper)': 9600,
-      'Scrap Iron Rebar & Steel Rod Cutoffs (Bundle of 25)': 3200,
-      'Second-hand Electric Drill (Bosch 650W)': 3800,
-      'Heavy Duty Metal Filing Cabinet': 8500,
-      'Usable Pine Wood Pallets': 400,
-      'Everyday Pre-Shrunk Cotton Casual Shirt': 650,
-      'Premium Apostolic Typography Graphic T-Shirt': 850,
-      'Bible Verse Hoodie': 1850,
-      'Weather-Resistant Insulated Winter Jacket': 2600,
-      'High-Gloss Ceramic Tea Mug': 300,
-      'Inspirational Scripture Ceramic Coffee Cup': 380,
-      'Protective Handcrafted Leather Bible Cover Case': 1200,
-      'Kalu Ynager Biblical Doctrine Study Books': 450,
-      'Eco-Friendly Canvas Scripture Tote Bag': 420,
-      'Embroidered Apostolic Monogram Baseball Cap': 500,
-      'Classic Heavyweight Cotton Hoodie': 1950,
-    };
-
-    const pricingMigration = await Migration.findOne({ key: 'v1_initial_realistic_pricing' });
-    if (!pricingMigration) {
-      for (const [prodName, realPrice] of Object.entries(realisticProductPrices)) {
-        await Product.updateMany({ name: prodName, price: { $ne: realPrice } }, { $set: { price: realPrice } });
-      }
-      await Migration.create({
-        key: 'v1_initial_realistic_pricing',
-        details: 'Applied baseline realistic ETB product prices for initial catalog products',
-      });
-    }
-
-    // If we already have 5 or more approved products, check and return
-    const approvedCount = await Product.countDocuments({ approvalStatus: 'APPROVED' });
-    if (approvedCount >= 5) {
-      return { success: true, count: approvedCount, seeded: false };
-    }
-
-    console.log(`[seedProducts] Approved products count is low (${approvedCount}). Checking existing products...`);
-
-    // 2. If products exist in DB with non-approved status, approve them
     const totalExisting = await Product.countDocuments({});
     if (totalExisting > 0) {
-      const updateResult = await Product.updateMany(
-        { approvalStatus: { $ne: 'APPROVED' } },
-        { $set: { approvalStatus: 'APPROVED' } }
-      );
-      console.log(`[seedProducts] Updated ${updateResult.modifiedCount} existing products to APPROVED.`);
-
-      const newApprovedCount = await Product.countDocuments({ approvalStatus: 'APPROVED' });
-      if (newApprovedCount >= 5) {
-        return { success: true, count: newApprovedCount, seeded: false };
-      }
+      return { success: true, count: totalExisting, seeded: false };
     }
 
-    console.log('[seedProducts] Seeding verified materials catalog for Adama City...');
+    console.log('[seedProducts] Product catalog is empty. Seeding verified materials catalog for Adama City...');
 
     // 3. Ensure Categories exist
     const defaultCategories = [
