@@ -7,7 +7,8 @@ const AppError = require('../utils/appError');
 const asyncHandler = require('../utils/asyncHandler');
 const mongoose = require('mongoose');
 const { calculateDistanceKm } = require('../config/serviceArea');
-const ensureApprovedProductsExist = require('../jobs/seedProducts');
+
+const escapeRegex = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 // Helper for parsing filters
 const buildFilters = async (query) => {
@@ -21,8 +22,13 @@ const buildFilters = async (query) => {
     if (mongoose.Types.ObjectId.isValid(query.category)) {
       filter.category = query.category;
     } else {
-      const cat = await Category.findOne({ slug: query.category.toLowerCase().trim() });
-      if (cat) filter.category = cat._id;
+      const cat = await Category.findOne({ slug: String(query.category).toLowerCase().trim() });
+      if (cat) {
+        filter.category = cat._id;
+      } else {
+        // Explicit non-existent category slug should yield 0 results rather than ignoring filter
+        filter.category = new mongoose.Types.ObjectId();
+      }
     }
   }
 
@@ -31,27 +37,65 @@ const buildFilters = async (query) => {
     if (mongoose.Types.ObjectId.isValid(query.materialType)) {
       filter.materialType = query.materialType;
     } else {
-      const mat = await MaterialType.findOne({ slug: query.materialType.toLowerCase().trim() });
-      if (mat) filter.materialType = mat._id;
+      const mat = await MaterialType.findOne({ slug: String(query.materialType).toLowerCase().trim() });
+      if (mat) {
+        filter.materialType = mat._id;
+      } else {
+        filter.materialType = new mongoose.Types.ObjectId();
+      }
     }
   }
 
   // Condition filter
   if (query.condition) {
-    const conditions = Array.isArray(query.condition) ? query.condition : query.condition.split(',');
-    filter.condition = { $in: conditions };
+    const conditions = (Array.isArray(query.condition) ? query.condition : String(query.condition).split(','))
+      .map((c) => c.trim())
+      .filter(Boolean);
+    if (conditions.length > 0) {
+      filter.condition = { $in: conditions };
+    }
   }
 
-  // Price range filter
-  if (query.minPrice || query.maxPrice) {
+  // Price range filter (validated finite numbers)
+  const hasMinPrice = query.minPrice !== undefined && query.minPrice !== '' && Number.isFinite(Number(query.minPrice));
+  const hasMaxPrice = query.maxPrice !== undefined && query.maxPrice !== '' && Number.isFinite(Number(query.maxPrice));
+  if (hasMinPrice || hasMaxPrice) {
     filter.price = {};
-    if (query.minPrice) filter.price.$gte = Number(query.minPrice);
-    if (query.maxPrice) filter.price.$lte = Number(query.maxPrice);
+    if (hasMinPrice) filter.price.$gte = Number(query.minPrice);
+    if (hasMaxPrice) filter.price.$lte = Number(query.maxPrice);
   }
 
-  // Text search on name & description
-  if (query.search) {
-    filter.$text = { $search: query.search };
+  // Case-insensitive partial & multi-field search across name, description, category, materialType, and location
+  const rawSearch = typeof query.search === 'string' ? query.search.trim().slice(0, 100) : '';
+  if (rawSearch.length > 0) {
+    const tokens = rawSearch.split(/\s+/).filter(Boolean).slice(0, 8);
+    const andClauses = [];
+
+    for (const token of tokens) {
+      const tokenRegex = new RegExp(escapeRegex(token), 'i');
+      const [matchingCats, matchingMats] = await Promise.all([
+        Category.find({ $or: [{ name: tokenRegex }, { slug: tokenRegex }] }).select('_id'),
+        MaterialType.find({ $or: [{ name: tokenRegex }, { slug: tokenRegex }] }).select('_id'),
+      ]);
+
+      const tokenOr = [
+        { name: tokenRegex },
+        { description: tokenRegex },
+        { 'location.subCity': tokenRegex },
+        { 'location.city': tokenRegex },
+      ];
+      if (matchingCats.length > 0) {
+        tokenOr.push({ category: { $in: matchingCats.map((c) => c._id) } });
+      }
+      if (matchingMats.length > 0) {
+        tokenOr.push({ materialType: { $in: matchingMats.map((m) => m._id) } });
+      }
+      andClauses.push({ $or: tokenOr });
+    }
+
+    if (andClauses.length > 0) {
+      filter.$and = andClauses;
+    }
   }
 
   // Stock availability
@@ -64,12 +108,6 @@ const buildFilters = async (query) => {
 
 // 1. Get all public products (with filters & pagination & location-aware sorting)
 exports.getPublicProducts = asyncHandler(async (req, res, next) => {
-  // Automatically guarantee materials catalog is populated if database is unseeded
-  const totalApproved = await Product.countDocuments({ approvalStatus: 'APPROVED' });
-  if (totalApproved === 0) {
-    await ensureApprovedProductsExist();
-  }
-
   const filter = await buildFilters(req.query);
 
   const { buyerLat, buyerLng, sortBy } = req.query;
@@ -83,8 +121,8 @@ exports.getPublicProducts = asyncHandler(async (req, res, next) => {
   const numBuyerLng = hasBuyerLocation ? Number(buyerLng) : null;
 
   // Pagination params
-  const page = Number(req.query.page) || 1;
-  const limit = Number(req.query.limit) || 12;
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 12));
   const skip = (page - 1) * limit;
 
   // Standard MongoDB sorting (if not distance-based)
