@@ -105,8 +105,9 @@ const connectDB = async () => {
     // Run auto image sanitation on primary DB
     await cleanseProductImagesInDatabase();
 
-    // Guarantee verified approved materials exist in primary DB
+    // Guarantee verified approved materials exist in primary DB (one-time safe reconciliation + seed-if-empty)
     try {
+      await ensureApprovedProductsExist.reconcileAdamaMaterialsCatalog();
       await ensureApprovedProductsExist();
     } catch (prodErr) {
       console.warn('Auto-product seed note:', prodErr.message);
