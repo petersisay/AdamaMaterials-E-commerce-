@@ -1,6 +1,6 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useSearchParams, Link } from 'react-router-dom';
-import { Search, SlidersHorizontal, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-react';
+import { Search, SlidersHorizontal, ChevronLeft, ChevronRight, RotateCcw, X } from 'lucide-react';
 import api from '../services/api';
 import { getMaterialFallbackImage } from '../utils/materialImages';
 import { formatETB } from '../utils/formatCurrency';
@@ -26,19 +26,73 @@ const CatalogPage: React.FC = () => {
   const maxPrice = searchParams.get('maxPrice') || '';
   const conditions: string[] = (searchParams.get('condition') || '').split(',').filter(Boolean);
 
+  const [searchInput, setSearchInput] = useState(search);
+  const requestIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useEffect(() => {
     // Fetch filter options
     api.get('/categories').then(res => setCategories(res.data.categories)).catch(err => console.error(err));
     api.get('/material-types').then(res => setMaterialTypes(res.data.materialTypes)).catch(err => console.error(err));
   }, []);
 
-  const fetchCatalogProducts = (retryCount = 0) => {
+  // Keep local input synced with URL search param (e.g. Clear filters, LandingPage search, browser back/forward)
+  useEffect(() => {
+    setSearchInput(search);
+  }, [search]);
+
+  const updateParam = useCallback((key: string, value: string) => {
+    setSearchParams((prevParams) => {
+      const nextParams = new URLSearchParams(prevParams);
+      if (value) {
+        nextParams.set(key, value);
+      } else {
+        nextParams.delete(key);
+      }
+      if (key !== 'page') {
+        nextParams.set('page', '1'); // reset page only when filters change
+      }
+      return nextParams;
+    });
+    if (key === 'page') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [setSearchParams]);
+
+  // Debounce search input before updating URL searchParams to avoid excessive API calls
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === search.trim()) return;
+
+    const timer = setTimeout(() => {
+      updateParam('search', trimmed);
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [searchInput, search, updateParam]);
+
+  const fetchCatalogProducts = useCallback((retryCount = 0) => {
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const currentRequestId = ++requestIdRef.current;
+
     setLoading(true);
     setError(null);
+
     const query = new URLSearchParams();
     query.set('page', page.toString());
     query.set('limit', '8');
-    if (search) query.set('search', search);
+    const trimmedSearch = search.trim();
+    if (trimmedSearch) query.set('search', trimmedSearch);
     if (category) query.set('category', category);
     if (materialType) query.set('materialType', materialType);
     if (sortBy) query.set('sortBy', sortBy);
@@ -46,8 +100,9 @@ const CatalogPage: React.FC = () => {
     if (maxPrice) query.set('maxPrice', maxPrice);
     if (conditions && conditions.length > 0) query.set('condition', conditions.join(','));
 
-    api.get(`/products?${query.toString()}`)
+    api.get(`/products?${query.toString()}`, { signal: controller.signal })
       .then(res => {
+        if (currentRequestId !== requestIdRef.current) return;
         if (res.data?.success) {
           setProducts(res.data.products || []);
           setTotal(res.data.total || 0);
@@ -56,39 +111,39 @@ const CatalogPage: React.FC = () => {
         } else {
           setError('Could not load products. Please try again.');
         }
+        setLoading(false);
       })
       .catch(err => {
+        if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED' || controller.signal.aborted) {
+          return;
+        }
+        if (currentRequestId !== requestIdRef.current) return;
         console.error('Error fetching products:', err);
         if (retryCount < 1) {
-          setTimeout(() => fetchCatalogProducts(retryCount + 1), 1500);
+          retryTimerRef.current = setTimeout(() => {
+            if (currentRequestId === requestIdRef.current) {
+              fetchCatalogProducts(retryCount + 1);
+            }
+          }, 1500);
         } else {
           setError(err?.response?.data?.message || 'Could not connect to marketplace service. Please check your connection or retry.');
+          setLoading(false);
         }
-      })
-      .finally(() => {
-        setLoading(false);
       });
-  };
+  }, [page, search, category, materialType, sortBy, minPrice, maxPrice, searchParams]);
 
   useEffect(() => {
-    fetchCatalogProducts();
-  }, [searchParams]);
-
-  const updateParam = (key: string, value: string) => {
-    const nextParams = new URLSearchParams(searchParams);
-    if (value) {
-      nextParams.set(key, value);
-    } else {
-      nextParams.delete(key);
-    }
-    if (key !== 'page') {
-      nextParams.set('page', '1'); // reset page only when filters change
-    }
-    setSearchParams(nextParams);
-    if (key === 'page') {
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  };
+    fetchCatalogProducts(0);
+    return () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [fetchCatalogProducts]);
 
   const toggleCondition = (cond: string) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -110,7 +165,13 @@ const CatalogPage: React.FC = () => {
   };
 
   const handleClearFilters = () => {
+    setSearchInput('');
     setSearchParams(new URLSearchParams());
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    updateParam('search', searchInput.trim());
   };
 
   return (
@@ -125,16 +186,30 @@ const CatalogPage: React.FC = () => {
         
         {/* Sort and search */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full md:w-auto">
-          <div className="relative flex-1 sm:w-64">
-            <Search className="absolute left-3 top-3 w-4 h-4 text-slate-400" />
+          <form onSubmit={handleSearchSubmit} className="relative flex-1 sm:w-64">
+            <Search className="absolute left-3 top-3 w-4 h-4 text-slate-400 pointer-events-none" />
             <input
               type="text"
-              value={search}
-              onChange={(e) => updateParam('search', e.target.value)}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
               placeholder="Search materials..."
-              className="pl-9 pr-4 py-2 border border-slate-200 bg-white rounded-xl text-sm w-full focus:outline-none focus:ring-2 focus:ring-primary-500"
+              aria-label="Search materials"
+              className="pl-9 pr-8 py-2 border border-slate-200 bg-white rounded-xl text-sm w-full focus:outline-none focus:ring-2 focus:ring-primary-500"
             />
-          </div>
+            {searchInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput('');
+                  updateParam('search', '');
+                }}
+                aria-label="Clear search"
+                className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 p-0.5 rounded-full cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
+          </form>
           <select
             value={sortBy}
             onChange={(e) => updateParam('sortBy', e.target.value)}
