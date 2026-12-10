@@ -248,4 +248,39 @@ test.describe('Catalog Stability & Product Search Suite', () => {
     assert.strictEqual(empty.data.total, 0);
     assert.deepStrictEqual(empty.data.products, []);
   });
+
+  test('Reconciliation: moves legacy non-material items to DRAFT, seeds genuine Adama materials, and runs at most once', async () => {
+    const legacy = await Product.create({
+      name: 'High-Gloss Ceramic Tea Mug',
+      description: 'Legacy ACE mug',
+      price: 450,
+      quantity: 10,
+      category: furnitureCatId,
+      materialType: plasticMatId,
+      condition: 'Good',
+      images: ['https://example.com/mug.jpg'],
+      seller: sellerId,
+      approvalStatus: 'APPROVED',
+      location: { subCity: 'Kebele 04', city: 'Adama' },
+    });
+
+    const firstRun = await ensureApprovedProductsExist.reconcileAdamaMaterialsCatalog();
+    assert.strictEqual(firstRun.success, true);
+    assert.strictEqual(firstRun.hiddenCount, 1);
+
+    const legacyAfter = await Product.findById(legacy._id);
+    assert.strictEqual(legacyAfter.approvalStatus, 'DRAFT', 'Legacy item must be hidden from public catalog without deletion');
+
+    // Genuine Adama materials must now be present and approved
+    const motor = await Product.findOne({ name: 'Used 3-Phase Industrial Electric Motor (5.5kW)', approvalStatus: 'APPROVED' });
+    assert.ok(motor, 'Genuine Adama industrial motor must be seeded and approved');
+
+    // Second run must be a no-op and preserve any edits
+    await Product.updateOne({ _id: motor._id }, { $set: { price: 19999 } });
+    const secondRun = await ensureApprovedProductsExist.reconcileAdamaMaterialsCatalog();
+    assert.strictEqual(secondRun.alreadyMigrated, true);
+
+    const motorAfterSecondRun = await Product.findById(motor._id);
+    assert.strictEqual(motorAfterSecondRun.price, 19999, 'Subsequent startups must preserve seller edits');
+  });
 });
