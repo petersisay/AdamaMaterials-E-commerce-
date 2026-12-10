@@ -21,22 +21,35 @@ const MaterialType = require('../models/MaterialType');
 const Product = require('../models/Product');
 const Migration = require('../models/Migration');
 
-/**
- * Idempotent seeder that guarantees initial approved materials exist only when
- * the products collection is completely empty. Never overwrites existing products
- * or overrides admin approval statuses.
- */
-async function ensureApprovedProductsExist() {
-  try {
-    const totalExisting = await Product.countDocuments({});
-    if (totalExisting > 0) {
-      return { success: true, count: totalExisting, seeded: false };
-    }
+const LEGACY_ACE_PRODUCT_NAMES = [
+  'High-Gloss Ceramic Tea Mug',
+  'Tea Mug',
+  'Everyday Pre-Shrunk Cotton Casual Shirt',
+  'Shirt',
+  'Premium Apostolic Typography Graphic T-Shirt',
+  'T-Shirt',
+  'Weather-Resistant Insulated Winter Jacket',
+  'Jacket',
+  'Inspirational Scripture Ceramic Coffee Cup',
+  'Bible Verse Coffee Cup',
+  'Eco-Friendly Canvas Scripture Tote Bag',
+  'Bible Verse Tote Bag',
+  'Bible Verse Hoodie',
+  'Bible Verse Hoddie',
+  'Protective Handcrafted Leather Bible Cover Case',
+  'Bible Cover',
+  'Kalu Ynager Biblical Doctrine Study Books',
+  'Biblical Books',
+  'Embroidered Apostolic Monogram Baseball Cap',
+  'Cap',
+  'Classic Heavyweight Cotton Hoodie',
+  'Hoodie',
+  'Hoddie',
+];
 
-    console.log('[seedProducts] Product catalog is empty. Seeding verified materials catalog for Adama City...');
-
-    // 3. Ensure Categories exist
-    const defaultCategories = [
+async function seedAdamaMaterialsCatalog() {
+  // Ensure Categories exist
+  const defaultCategories = [
       { name: 'Furniture', slug: 'furniture', description: 'Desks, chairs, tables, and cabinets made of wood, metal, or plastic' },
       { name: 'Used Construction Materials', slug: 'used-construction-materials', description: 'Timber, corrugated iron, bricks, stone, and demolition scrap' },
       { name: 'Industrial Scrap & Heavy Materials', slug: 'industrial-scrap-heavy-materials', description: 'Heavy structural beams, motors, pumps, and metal cutoffs' },
@@ -292,19 +305,64 @@ async function ensureApprovedProductsExist() {
       const existing = await Product.findOne({ name: p.name });
       if (!existing) {
         await Product.create(p);
-      } else if (existing.approvalStatus !== 'APPROVED') {
-        existing.approvalStatus = 'APPROVED';
-        await existing.save();
       }
     }
 
     const finalApproved = await Product.countDocuments({ approvalStatus: 'APPROVED' });
-    console.log(`[seedProducts] Successfully guaranteed ${finalApproved} approved materials in Adama catalog! 🎉`);
+    console.log(`[seedProducts] Successfully ensured ${finalApproved} approved materials in Adama catalog! 🎉`);
     return { success: true, count: finalApproved, seeded: true };
+}
+
+/**
+ * Idempotent seeder that guarantees initial approved materials exist only when
+ * the products collection is completely empty. Never overwrites existing products
+ * or overrides admin approval statuses.
+ */
+async function ensureApprovedProductsExist() {
+  try {
+    const totalExisting = await Product.countDocuments({});
+    if (totalExisting > 0) {
+      return { success: true, count: totalExisting, seeded: false };
+    }
+
+    console.log('[seedProducts] Product catalog is empty. Seeding verified materials catalog for Adama City...');
+    return await seedAdamaMaterialsCatalog();
   } catch (err) {
     console.error('[seedProducts] Error ensuring approved products:', err);
     return { success: false, error: err.message };
   }
 }
 
+/**
+ * One-time safe catalog reconciliation: moves unrelated legacy ACE-store items
+ * out of the public catalog (to DRAFT, preserving historical order IDs) and
+ * ensures the genuine Adama usable materials catalog is populated.
+ */
+async function reconcileAdamaMaterialsCatalog() {
+  try {
+    const existingMigration = await Migration.findOne({ key: 'v3_reconcile_adama_materials_catalog' });
+    if (existingMigration) {
+      return { success: true, alreadyMigrated: true };
+    }
+
+    const hiddenResult = await Product.updateMany(
+      { name: { $in: LEGACY_ACE_PRODUCT_NAMES }, approvalStatus: 'APPROVED' },
+      { $set: { approvalStatus: 'DRAFT' } }
+    );
+
+    const seedResult = await seedAdamaMaterialsCatalog();
+
+    await Migration.create({
+      key: 'v3_reconcile_adama_materials_catalog',
+      details: `Moved ${hiddenResult.modifiedCount} legacy non-material items to DRAFT and ensured Adama materials catalog`,
+    });
+
+    return { success: true, hiddenCount: hiddenResult.modifiedCount, ...seedResult };
+  } catch (err) {
+    console.error('[seedProducts] Reconciliation note:', err.message);
+    return { success: false, error: err.message };
+  }
+}
+
+ensureApprovedProductsExist.reconcileAdamaMaterialsCatalog = reconcileAdamaMaterialsCatalog;
 module.exports = ensureApprovedProductsExist;
